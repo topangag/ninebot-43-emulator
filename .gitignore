@@ -1,18 +1,41 @@
-# Build and Release Folders
-bin-debug/
-bin-release/
-[Oo]bj/
-[Bb]in/
+# Firmware, OTA binaries, ROMFS themes & fonts (NEVER commit proprietary firmware)
+*.bin
+*.rfs
+*.ttf
+*.otf
+*.itb
+*.fit
+*.aic
+*.elf
+*.img
+meta.json
+firmware/
+ota/
 
-# Other files and folders
-.settings/
+# Portable QEMU binaries & DLLs (install locally or place in ./qemu/)
+qemu/*.exe
+qemu/*.dll
+qemu/qemu-system-riscv32
+qemu/share/
 
-# Executables
-*.swf
-*.air
-*.ipa
-*.apk
+# Runtime outputs & screenshots
+snapshots/
+output/
+*.png
+*.jpg
+*.log
+last-run.json
 
-# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
-# should NOT be excluded as they contain compiler settings and other important
-# information for Eclipse / Flash Builder.
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+Thumbs.db
