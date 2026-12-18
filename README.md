@@ -80,9 +80,10 @@ python -m emulator.cli --ota /path/to/your_43_tft_ota.bin \
 python -m emulator.cli --ota /path/to/your_43_tft_ota.bin \
   --ticks 2600 --fast-idle --custom-theme demo --frame snapshots/custom_theme.png
 ```
+### 4.对于获取固件
+本仓库不提供任何固件，固件获取请从正规渠道获取。
 
 ## 目录结构
-
 ```text
 ninebot-43-emulator/
 ├── Start-Emulator.cmd          # Windows 一键启动 / 拖拽加载入口
