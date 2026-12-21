@@ -22,6 +22,13 @@ import zlib
 from .container_reader import load_firmware_container
 from .custom_theme import build_demo_custom_theme
 from .fast_accel import (
+    BLIT_ARGS,
+    LIVE_ENTER_PC,
+    LIVE_EXIT_PC,
+    LIVE_IRQ_STATE,
+    LIVE_PNG_PC,
+    _jal,
+    can_use_native_irq,
     clear_fast_slot,
     prepare_preload,
     register_fast_slot,
@@ -284,7 +291,64 @@ class Remote:
             block = data[pos : pos + step]
             self.require(f"M{address + pos:x},{len(block):x}:" + block.hex())
 
+    ram_reader = None
+    child_handle = None
+
+    def enable_live_reads(self, verify_addr: int = 0x40000000) -> bool:
+        """Map QEMU's flat 1056 MiB guest RAM via gpa2hva + ReadProcessMemory (Windows x64).
+
+        Only reads the child QEMU process we launched while it is stopped at a GDB breakpoint.
+        Falls back cleanly to standard GDB memory packets on other platforms or verification failure.
+        """
+        import ctypes
+        import re
+
+        if not self.child_handle or not hasattr(ctypes, "windll") or ctypes.sizeof(ctypes.c_void_p) != 8:
+            return False
+        limit = 1056 << 20
+
+        def translate(addr: int):
+            reply = self.command("qRcmd," + f"gpa2hva {addr:#x}".encode().hex())
+            output = bytearray()
+            while reply.startswith("O") and reply != "OK":
+                output.extend(bytes.fromhex(reply[1:]))
+                reply = self._read_packet()
+            match = re.search(rb"\(ram\) is (?:0x)?([0-9a-fA-F]+)", output)
+            return int(match[1], 16) if reply == "OK" and match else None
+
+        hva_base = translate(0)
+        if not hva_base or translate(limit - 1) != hva_base + limit - 1:
+            return False
+        read_fn = ctypes.WinDLL("kernel32").ReadProcessMemory
+        read_fn.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        )
+        read_fn.restype = ctypes.c_int
+
+        def read_ram(addr: int, size: int):
+            if size < 0 or not 0 <= addr <= limit - size:
+                return None
+            buf = ctypes.create_string_buffer(size)
+            got = ctypes.c_size_t()
+            if read_fn(self.child_handle, hva_base + addr, buf, size, ctypes.byref(got)) and got.value == size:
+                return buf.raw
+            return None
+
+        if read_ram(verify_addr, 64) != self.read_memory(verify_addr, 64):
+            return False
+        self.ram_reader = read_ram
+        return True
+
     def read_memory(self, address: int, size: int) -> bytes:
+        if self.ram_reader is not None:
+            data = self.ram_reader(address, size)
+            if data is not None:
+                return data
+            self.ram_reader = None
         if size <= self.CHUNK:
             chunk = self.command(f"m{address:x},{size:x}")
             if len(chunk) != 2 * size:
@@ -327,7 +391,9 @@ def board(qemu_exe: Path, preload_files=None, cwd=None):
         try:
             conn, _ = listener.accept()
             with conn:
-                yield Remote(conn)
+                remote = Remote(conn)
+                remote.child_handle = getattr(process, "_handle", None)
+                yield remote
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -441,7 +507,7 @@ def handle_ve_jpeg(gdb, regs, boot_cache=None):
     }
 
 
-def handle_ve_png(gdb, regs):
+def handle_ve_png(gdb, regs, cache=None):
     from PIL import Image
 
     ve_png_en, = struct.unpack("<I", gdb.read_memory(VE_BASE + 0x18, 4))
@@ -463,21 +529,34 @@ def handle_ve_png(gdb, regs):
     png_bytes = gdb.read_memory(phy_base, pkt_size)
     if png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("VE PNG packet does not begin with PNG signature")
-    img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-    if img.size != (width, height):
-        raise ValueError(f"PNG size {img.size} does not match VE register {width}x{height}")
-    if clip_sz & 0x80000000:
-        cx, cy = (clip_pos >> 16) & 0x1FFF, clip_pos & 0x1FFF
-        cw, ch = (clip_sz >> 16) & 0x1FFF, clip_sz & 0x1FFF
-        img = img.crop((cx, cy, cx + cw, cy + ch))
-        width, height = cw, ch
-    raw_rows, fmt_name, bpp = _pack_ve_pixels(img, png_fmt & 7)
-    _write_strided_image(gdb, dst0, raw_rows, width, height, bpp, stride)
+    entry = cache.get(png_bytes) if cache else None
+    dma = bool(
+        entry
+        and entry[1:] == (width, height)
+        and not (clip_sz & 0x80000000)
+        and not (png_fmt & 7)
+        and stride == ((width * 4 + 15) & ~15)
+        and GUEST_RAM_START <= dst0 <= GUEST_RAM_END - height * stride
+    )
+    if dma:
+        fmt_name = "ARGB8888"
+        gdb.memory(BLIT_ARGS, struct.pack("<3I", entry[0], dst0, stride * height))
+    else:
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
+        if img.size != (width, height):
+            raise ValueError(f"PNG size {img.size} does not match VE register {width}x{height}")
+        if clip_sz & 0x80000000:
+            cx, cy = (clip_pos >> 16) & 0x1FFF, clip_pos & 0x1FFF
+            cw, ch = (clip_sz >> 16) & 0x1FFF, clip_sz & 0x1FFF
+            img = img.crop((cx, cy, cx + cw, cy + ch))
+            width, height = cw, ch
+        raw_rows, fmt_name, bpp = _pack_ve_pixels(img, png_fmt & 7)
+        _write_strided_image(gdb, dst0, raw_rows, width, height, bpp, stride)
     gdb.memory(VE_BASE + 0x148, struct.pack("<I", png_start & ~0x80000000))
     gdb.memory(VE_BASE + 0x104, struct.pack("<I", 1))
     return {
         "codec": "png",
-        "backend": "host_pillow",
+        "backend": "ram_dma_argb" if dma else "host_pillow",
         "output": hex(dst0),
         "width": width,
         "height": height,
@@ -500,6 +579,29 @@ def read_de_state(gdb) -> dict:
         "rect0_stride": rect_stride & 0x7FFF,
         "rect0_addr": hex(rect_addr),
     }
+
+
+def validate_de_scanout(fb: dict, de: dict) -> int:
+    """Validate that ArtInChip DE UI rect0 points to one of the guest's two RGB565 framebuffers."""
+    if (
+        not de["ui_enabled"]
+        or not de["rect0_enabled"]
+        or de["ui_format"] != 14
+        or de["rect0_size"] != [480, 272]
+        or de["rect0_offset"] != [0, 0]
+        or de["rect0_stride"] != 960
+        or (fb["width"], fb["height"], fb["stride"], fb["bpp"], fb["bytes"]) != (480, 272, 960, 16, 261120)
+    ):
+        raise ValueError("Unverified TFT display geometry or layer format")
+    addr = int(de["rect0_addr"], 16)
+    fb_base = int(fb["address"], 16)
+    if (
+        not (GUEST_RAM_START <= fb_base <= GUEST_RAM_END - fb["bytes"] * 2)
+        or addr not in (fb_base, fb_base + fb["bytes"])
+        or addr + fb["bytes"] > GUEST_RAM_END
+    ):
+        raise ValueError(f"Unexpected TFT display plane {addr:#x} (base={fb_base:#x})")
+    return addr
 
 
 def get_csr(gdb, number: int) -> int:
@@ -532,7 +634,9 @@ def run(
     custom_theme=None,
     fast_idle: bool = False,
     realtime: bool = False,
+    live_preview: bool = False,
     on_frame=None,
+    on_clock=None,
     on_event=None,
     command_queue=None,
     stop_event=None,
@@ -628,11 +732,12 @@ def run(
         fast_asset_addrs = None
         boot_cache = None
         native_io_patched = False
+        live = bool(live_preview and realtime and fast_idle)
         stage_dir = None
         if fast_idle:
             stage_dir = stack.enter_context(tempfile.TemporaryDirectory())
             preload_files, fast_asset_addrs, boot_cache, native_io_patched = prepare_preload(
-                stage_dir, code, guest_assets, profile
+                stage_dir, code, guest_assets, profile, live=live
             )
         if realtime and sys.platform == "win32":
             try:
@@ -648,6 +753,32 @@ def run(
             gdb.no_ack = True
         gdb.command("qXfer:features:read:target.xml:0,700")
         gdb.command("?")
+
+        png_dma = False
+        if live and profile.ve_png_start is not None:
+            png_off = profile.ve_png_start - base
+            if png_off + 6 <= len(code) and code[png_off : png_off + 2] == b"\x68\x00":
+                next_w, = struct.unpack_from("<I", code, png_off + 2)
+                png_dma = (next_w & 0x7F) == 0x6F and ((next_w >> 7) & 31) == 1
+
+        native_irq = False
+        if live and can_use_native_irq(profile):
+            ipop_off = profile.ipop - base
+            idle_off = profile.idle - base
+            cpoll_ok = (
+                profile.console_poll is None
+                or code[profile.console_poll - base : profile.console_poll - base + 2] == bytes.fromhex("aa85")
+            )
+            if (
+                code[ipop_off : ipop_off + 4] == bytes.fromhex("0b005000")
+                and code[idle_off : idle_off + 6] == bytes.fromhex("01448bc78444")
+                and cpoll_ok
+            ):
+                gdb.memory(profile.ipop, _jal(profile.ipop, LIVE_EXIT_PC))
+                native_irq = True
+        report["native_irq"] = native_irq
+        if live:
+            report["ram_reader"] = "local" if gdb.enable_live_reads(base) else "gdb"
         if not fast_idle:
             gdb.memory(base, code)
         # Initialize CLIC base config register
@@ -677,6 +808,13 @@ def run(
             profile.ve_png_start,
             profile.lvgl_flush,
         ]
+        if native_irq and profile.ipop in hooks:
+            hooks.remove(profile.ipop)
+        # LVGL may flush several dirty rectangles before a single DE flip.
+        # In live_display mode, read the complete 480x272 front plane on DE swap at idle.
+        live_display = bool(live and on_frame is not None and profile.fb_alloc is not None)
+        if live_display and profile.lvgl_flush in hooks:
+            hooks.remove(profile.lvgl_flush)
         if profile.trap_entry:
             hooks.append(profile.trap_entry)
         if profile.console_poll:
@@ -722,12 +860,14 @@ def run(
 
         sim_wall_t0 = None
         sim_tick_t0 = 0
+        clock_due = 0.0
         rate_wall_t0 = time.perf_counter()
         rate_tick_t0 = 0
         sim_speed = 0.0
         shadow_fb = None
         dirty_span = None
         dirty_pix_addr = 0
+        live_front = None
         last_frame_emit = 0.0
         last_flush_buf = None
 
@@ -833,7 +973,7 @@ def run(
                     gdb.require("G" + struct.pack("<33I", *regs).hex())
                     start = fn_addr
                 else:
-                    if loop_hook_active and not scheduled_cmds and (command_queue is None or command_queue.empty()):
+                    if loop_hook_active and (live or not scheduled_cmds) and (command_queue is None or command_queue.empty()):
                         gdb.require(f"z0,{profile.lvgl_loop_hook:x},4")
                         loop_hook_active = False
                     regs[10] = profile.lvgl_loop_lui_val
@@ -865,7 +1005,7 @@ def run(
                     if cmd_return_bp_set:
                         gdb.require(f"z0,{profile.lvgl_cmd_return:x},4")
                         cmd_return_bp_set = False
-                    if loop_hook_active and not scheduled_cmds and (command_queue is None or command_queue.empty()):
+                    if loop_hook_active and (live or not scheduled_cmds) and (command_queue is None or command_queue.empty()):
                         gdb.require(f"z0,{profile.lvgl_loop_hook:x},4")
                         loop_hook_active = False
                     regs[10] = profile.lvgl_loop_lui_val
@@ -916,16 +1056,19 @@ def run(
                     start = pc + 2
 
             elif pc == profile.ve_png_start:
-                info = handle_ve_png(gdb, regs)
+                info = handle_ve_png(gdb, regs, boot_cache) if png_dma else handle_ve_png(gdb, regs)
                 if tick_limit > 0:
                     report.setdefault("ve_decodes", []).append(info)
                 else:
                     report["ve_decode_count"] = report.get("ve_decode_count", 0) + 1
                 if info["irq_enabled"]:
                     ve_irq_pending = True
-                regs[10] = (regs[2] + 0xC) & 0xFFFFFFFF
-                gdb.require("G" + struct.pack("<33I", *regs).hex())
-                start = pc + 2
+                if info["backend"] == "ram_dma_argb":
+                    start = LIVE_PNG_PC
+                else:
+                    regs[10] = (regs[2] + 0xC) & 0xFFFFFFFF
+                    gdb.require("G" + struct.pack("<33I", *regs).hex())
+                    start = pc + 2
 
             elif pc == profile.lvgl_flush:
                 lvgl_ready = True
@@ -1063,6 +1206,34 @@ def run(
                 start = pc + 4
 
             elif pc in (profile.idle, profile.console_poll):
+                if live_display and "guest_fb" in report:
+                    de = read_de_state(gdb)
+                    if de["ui_enabled"] and de["rect0_enabled"]:
+                        try:
+                            front = validate_de_scanout(report["guest_fb"], de)
+                        except ValueError:
+                            front = None
+                        if front is not None and front != live_front:
+                            live_front = front
+                            plane = gdb.read_memory(front, report["guest_fb"]["bytes"])
+                            last_flush_buf = plane
+                            report["display_flips"] = report.get("display_flips", 0) + 1
+                            if report["display_flips"] >= 2:
+                                lvgl_ready = True
+                            if "lvgl_flush" not in report["stages"]:
+                                report["stages"].append("lvgl_flush")
+                                if on_stage:
+                                    on_stage("lvgl_flush")
+                            on_frame(
+                                plane,
+                                dict(
+                                    tick=count,
+                                    view_id=active_view_id,
+                                    source="DE",
+                                    sim_speed=round(sim_speed, 2),
+                                    pixels=hex(front),
+                                ),
+                            )
                 if dirty_span is not None and shadow_fb is not None and dirty_pix_addr and fast_idle and realtime and on_frame:
                     now_f = time.perf_counter()
                     if (now_f - last_frame_emit) >= 0.016:
@@ -1085,9 +1256,12 @@ def run(
                 while timed_inputs and timed_inputs[0][0] <= count:
                     pending_cmds.append(timed_inputs.pop(0)[1])
                 if use_loop_hook and not loop_hook_active:
-                    if pending_cmds or (command_queue is not None and not command_queue.empty()):
+                    due_input = live and any(t <= count for t, _ in scheduled_cmds)
+                    if due_input or pending_cmds or (command_queue is not None and not command_queue.empty()):
                         gdb.require(f"Z0,{profile.lvgl_loop_hook:x},4")
                         loop_hook_active = True
+                if native_irq:
+                    active_uart = None
 
                 status = get_csr(gdb, 0x300)
                 irq = 7
@@ -1099,7 +1273,7 @@ def run(
                         if ve_isr_verified:
                             irq = VE_IRQ
                             ve_irq_pending = False
-                    if irq == 7 and (de_vsync_check or (count & 15) == 0):
+                    if irq == 7 and (live or de_vsync_check or (count & 15) == 0):
                         if not de_enabled_verified:
                             de_ctrl, de_ien = struct.unpack("<2I", gdb.read_memory(DE_BASE + 0x1D0, 8))
                             de_enabled_verified = bool((de_ctrl & 1) and (de_ien & 1))
@@ -1118,7 +1292,7 @@ def run(
                                     irq = DE_IRQ
                                 else:
                                     de_vsync_check = False
-                    if irq == 7 and uart_ports and (uart_tx_busy or (count & 15) == 0):
+                    if irq == 7 and uart_ports and (live or uart_tx_busy or (count & 15) == 0):
                         found_tx = False
                         for uart in sorted(uart_ports):
                             port = (uart - UART0_BASE) // 0x1000
@@ -1143,7 +1317,7 @@ def run(
                         rt_tick, rt_hook = struct.unpack("<2I", gdb.read_memory(profile.rt_tick_addr, 8))
                         if rt_hook == 0:
                             soft_head, _, hard_head = struct.unpack("<3I", gdb.read_memory(profile.rt_soft_timer_list, 12))
-                            best = 50
+                            best = 25 if live else 50
                             for head, list_addr in (
                                 (hard_head, profile.rt_hard_timer_list),
                                 (soft_head, profile.rt_soft_timer_list),
@@ -1156,6 +1330,12 @@ def run(
                                         break
                                     if diff < best:
                                         best = diff
+                            if live and sim_wall_t0 is not None:
+                                due = sim_tick_t0 + int((time.perf_counter() - sim_wall_t0) * 1000)
+                                if due - count > best + 1:
+                                    best = max(best, min(25, due - count))
+                                if timed_inputs and timed_inputs[0][0] > count:
+                                    best = min(best, timed_inputs[0][0] - count)
                             if tick_limit > 0:
                                 best = min(best, max(1, tick_limit - count))
                             if scheduled_cmds:
@@ -1177,32 +1357,60 @@ def run(
                     count += step
                     ticks += 4000 * step
                     gdb.memory(0x2000BFF8, struct.pack("<Q", ticks))
-                    if (count - rate_tick_t0) >= 32:
-                        now = time.perf_counter()
-                        dt = now - rate_wall_t0
-                        if dt >= 0.20:
-                            sim_speed = ((count - rate_tick_t0) / 1000.0) / dt
-                            rate_wall_t0 = now
-                            rate_tick_t0 = count
-                    if realtime and lvgl_ready:
+                    if live and lvgl_ready:
                         now = time.perf_counter()
                         if sim_wall_t0 is None:
+                            sim_wall_t0 = rate_wall_t0 = now
+                            sim_tick_t0 = rate_tick_t0 = count
+                        ahead = sim_wall_t0 + (count - sim_tick_t0) * 0.001 - now
+                        if ahead > 0.001 and (command_queue is None or command_queue.empty()):
+                            if stop_event is not None:
+                                stop_event.wait(ahead)
+                            else:
+                                time.sleep(ahead)
+                            now = time.perf_counter()
+                        elif ahead < -2.0:
+                            report["clock_resets"] = report.get("clock_resets", 0) + 1
                             sim_wall_t0 = now
                             sim_tick_t0 = count
-                        else:
-                            target_wall = sim_wall_t0 + (count - sim_tick_t0) / 1000.0
-                            ahead = target_wall - now
-                            if ahead > 0.001 and (command_queue is None or command_queue.empty()):
-                                time.sleep(min(ahead, 0.012))
-                            elif ahead < -0.25:
+                        if now - rate_wall_t0 >= 0.5:
+                            sim_speed = (count - rate_tick_t0) * 0.001 / (now - rate_wall_t0)
+                            rate_wall_t0, rate_tick_t0 = now, count
+                        if on_clock and now >= clock_due:
+                            on_clock(count, sim_speed)
+                            clock_due = now + 0.05
+                    elif not live:
+                        if (count - rate_tick_t0) >= 32:
+                            now = time.perf_counter()
+                            dt = now - rate_wall_t0
+                            if dt >= 0.20:
+                                sim_speed = ((count - rate_tick_t0) / 1000.0) / dt
+                                rate_wall_t0 = now
+                                rate_tick_t0 = count
+                        if realtime and lvgl_ready:
+                            now = time.perf_counter()
+                            if sim_wall_t0 is None:
                                 sim_wall_t0 = now
                                 sim_tick_t0 = count
+                            else:
+                                target_wall = sim_wall_t0 + (count - sim_tick_t0) / 1000.0
+                                ahead = target_wall - now
+                                if ahead > 0.001 and (command_queue is None or command_queue.empty()):
+                                    time.sleep(min(ahead, 0.012))
+                                elif ahead < -0.25:
+                                    sim_wall_t0 = now
+                                    sim_tick_t0 = count
                 elif irq == VE_IRQ:
                     report["ve_interrupts"] = report.get("ve_interrupts", 0) + 1
                 elif irq == DE_IRQ:
                     report["de_vsync_interrupts"] = report.get("de_vsync_interrupts", 0) + 1
                 else:
                     report["uart_tx_interrupts"] = report.get("uart_tx_interrupts", 0) + 1
+
+                if native_irq:
+                    gdb.memory(LIVE_IRQ_STATE, struct.pack("<II", 0x80000000 | irq, pc + 2))
+                    start = LIVE_ENTER_PC
+                    continue
 
                 interrupted = (regs, status, get_csr(gdb, 0x342))
                 set_csr(gdb, 0x342, 0x80000000 | irq)
@@ -1334,6 +1542,8 @@ def run(
                 report["return_pc"] = hex(regs[1])
                 break
 
+        if native_irq:
+            report["switches"] = report.get("switches", 0) + struct.unpack("<I", gdb.read_memory(LIVE_IRQ_STATE + 0x90, 4))[0]
         report["timer_interrupts"] = count
         if guest_assets:
             report["asset_io"] = guest_assets.stats

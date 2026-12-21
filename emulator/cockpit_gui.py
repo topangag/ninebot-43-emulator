@@ -220,6 +220,9 @@ class CockpitApp:
         self.latest_meta = {}
         self.frame_seq = 0
         self.shown_seq = 0
+        self.shown_buf = None
+        self.guest_clock = (0, 0.0)
+        self._hud_due = 0.0
         self.fps_frames = 0
         self.fps_t0 = time.monotonic()
         self.display_fps = 0.0
@@ -627,6 +630,7 @@ class CockpitApp:
         self._init_photo()
         self.canvas.itemconfig(self.canvas_img, image=self.photo)
         self.shown_seq = -1
+        self.shown_buf = None
 
     def stop_emu(self):
         self.stop_evt.set()
@@ -677,6 +681,12 @@ class CockpitApp:
 
         self.stop_evt = threading.Event()
         self.cmd_q = queue.Queue()
+        stop, commands = self.stop_evt, self.cmd_q
+        self.guest_clock = (0, 0.0)
+        with self.frame_lock:
+            self.latest_buf, self.latest_meta = None, {}
+            self.frame_seq = self.shown_seq = 0
+            self.shown_buf = None
         self.last_error = ""
         self.boot_stage = "正在解析固件符号与启动 QEMU…"
         self.fps_frames = 0
@@ -686,8 +696,12 @@ class CockpitApp:
         self.hud_main.config(text=f"{self.active_title} [{self.active_sha8}] · 启动中…")
 
         for pid, val in INIT_VCU_PROPS:
-            self.cmd_q.put(("prop", pid, val))
+            commands.put(("prop", pid, val))
         init_tel = dict(self.telemetry_state, tcs_onoff=1, bt_navi=0, navi_frame_ready=0, bt_ble=0)
+
+        def on_clock(tick, speed):
+            if not stop.is_set():
+                self.guest_clock = (tick, speed)
 
         def on_stage(stage):
             stage_map = {
@@ -696,11 +710,13 @@ class CockpitApp:
                 "lvgl_main_loop": "LVGL 就绪 · 运行开机动画",
                 "lvgl_flush": "实时运行中",
             }
-            if stage in stage_map:
+            if not stop.is_set() and stage in stage_map:
                 self.boot_stage = stage_map[stage]
 
         def on_frame(buf, fmeta):
             with self.frame_lock:
+                if stop.is_set():
+                    return
                 self.latest_buf = buf
                 self.latest_meta = fmeta
                 self.frame_seq += 1
@@ -716,16 +732,18 @@ class CockpitApp:
                     custom_theme=self.custom_theme,
                     fast_idle=True,
                     realtime=True,
+                    live_preview=True,
+                    on_clock=on_clock,
                     on_stage=on_stage,
                     on_frame=on_frame,
-                    command_queue=self.cmd_q,
-                    stop_event=self.stop_evt,
+                    command_queue=commands,
+                    stop_event=stop,
                     telemetry=init_tel,
                 )
-                if not self.stop_evt.is_set():
+                if not stop.is_set():
                     self.last_error = f"QEMU 退出: {res.get('stop')}"
             except Exception as exc:
-                if not self.stop_evt.is_set():
+                if not stop.is_set():
                     self.last_error = f"{type(exc).__name__}: {str(exc)[:80]}"
 
         self.worker = threading.Thread(target=work, daemon=True)
@@ -739,7 +757,8 @@ class CockpitApp:
             if self.latest_buf is not None and self.frame_seq != self.shown_seq:
                 buf = self.latest_buf
                 self.shown_seq = self.frame_seq
-        if buf is not None:
+        if buf is not None and buf != self.shown_buf:
+            self.shown_buf = buf
             im = rgb565_to_image(buf)
             if self.scale != 1.0:
                 w, h = int(480 * self.scale), int(272 * self.scale)
@@ -754,21 +773,22 @@ class CockpitApp:
             self.fps_frames = 0
             self.fps_t0 = now
 
+        self.root.after(4, self._refresh_loop)
+        if now < self._hud_due:
+            return
+        self._hud_due = now + 0.1
         if self.last_error:
             self.dot.itemconfig(self.dot_id, fill=RED)
             self.hud_main.config(text=self.last_error)
         elif self.worker and self.worker.is_alive():
-            sim_speed = float(self.latest_meta.get("sim_speed", 0.0)) if self.latest_meta else 0.0
-            tick = int(self.latest_meta.get("tick", 0)) if self.latest_meta else 0
-            is_rt = 0.85 <= sim_speed <= 1.25
+            tick, sim_speed = self.guest_clock
+            is_rt = 0.95 <= sim_speed <= 1.05
             self.dot.itemconfig(self.dot_id, fill=ACCENT if is_rt else AMBER)
             self.hud_main.config(text=f"{self.active_title} [{self.active_sha8}] · {self.boot_stage}")
             self.hud_metrics.config(
                 text=f"RT {sim_speed:.2f}×  |  {self.display_fps:4.1f} FPS  |  T {tick / 1000.0:6.1f}s",
                 fg=ACCENT if is_rt else AMBER,
             )
-
-        self.root.after(16, self._refresh_loop)
 
     def save_snapshot(self):
         with self.frame_lock:

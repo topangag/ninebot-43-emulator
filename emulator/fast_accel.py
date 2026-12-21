@@ -19,8 +19,12 @@ from pathlib import Path
 from .rom import read_rom
 
 STUB_BASE = 0x3FFF8000
-SLOT_TABLE = 0x3FFF9000   # 8 x 16B: {uint32_t base, size, pos, active}
-BLIT_ARGS = 0x3FFF9100    # 5 x 4B: {src, dst, row_bytes, height, stride}
+SLOT_TABLE = 0x3FFF9000      # 8 x 16B: {uint32_t base, size, pos, active}
+BLIT_ARGS = 0x3FFF9100       # 5 x 4B: {src, dst, row_bytes, height, stride}
+LIVE_IRQ_STATE = 0x3FFFA000  # {mcause, resume_pc, old_mcause, old_mstatus, x0..x31, switches}
+LIVE_ENTER_PC = STUB_BASE + 0x400
+LIVE_EXIT_PC = STUB_BASE + 0x500
+LIVE_PNG_PC = STUB_BASE + 0x600
 ASSET_RAM_BASE = 0x40A00000
 BOOT_CACHE_BASE = 0x30000000
 
@@ -44,7 +48,7 @@ NATIVE_TIMER_READ = struct.pack(
 ZERO, RA, SP = 0, 1, 2
 T0, T1, T2 = 5, 6, 7
 S0 = 8
-A0, A1, A2 = 10, 11, 12
+A0, A1, A2, A5 = 10, 11, 12, 15
 T3, T4, T5, T6 = 28, 29, 30, 31
 
 
@@ -139,8 +143,11 @@ class _MiniRV32:
     def jalr(self, rd, rs1, imm):
         self.emit_u32(((imm & 0xFFF) << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x67)
 
+    def csrrw(self, rd, csr, rs1):
+        self.emit_u32(((csr & 0xFFF) << 20) | (rs1 << 15) | (1 << 12) | (rd << 7) | 0x73)
+
     def csrw(self, csr, rs1):
-        self.emit_u32(((csr & 0xFFF) << 20) | (rs1 << 15) | (1 << 12) | (0 << 7) | 0x73)
+        self.csrrw(ZERO, csr, rs1)
 
     def csrr(self, rd, csr):
         self.emit_u32(((csr & 0xFFF) << 20) | (0 << 15) | (2 << 12) | (rd << 7) | 0x73)
@@ -151,8 +158,38 @@ class _MiniRV32:
     def li(self, rd, imm):
         self.addi(rd, ZERO, imm)
 
+    def li32(self, rd, val: int):
+        val &= 0xFFFFFFFF
+        hi = ((val + 0x800) >> 12) & 0xFFFFF
+        lo = (val - (hi << 12)) & 0xFFFFFFFF
+        if lo >= 0x80000000:
+            lo -= 0x100000000
+        if hi == 0:
+            self.addi(rd, ZERO, lo)
+        else:
+            self.lui(rd, hi)
+            if lo != 0:
+                self.addi(rd, rd, lo)
+
     def ret(self):
         self.jalr(ZERO, RA, 0)
+
+    def jr(self, rs1):
+        self.jalr(ZERO, rs1, 0)
+
+    def jal_abs(self, target_addr: int, rd: int = 0):
+        imm = target_addr - (self.base + self.pos)
+        assert -0x100000 <= imm < 0x100000 and (imm & 1) == 0, f"jal out of range: {imm:#x}"
+        u = imm & 0x1FFFFF
+        w = (
+            (((u >> 20) & 1) << 31)
+            | (((u >> 1) & 0x3FF) << 21)
+            | (((u >> 11) & 1) << 20)
+            | (((u >> 12) & 0xFF) << 12)
+            | (rd << 7)
+            | 0x6F
+        )
+        self.emit_u32(w)
 
     def jump_abs(self, target_addr: int, reg: int = T0):
         hi = (target_addr + 0x800) >> 12
@@ -227,7 +264,18 @@ class _MiniRV32:
         return bytes(out)
 
 
-def build_stub_bytes(profile) -> bytes:
+def can_use_native_irq(profile) -> bool:
+    """Check whether native RV32 CLIC save/restore stubs can reach this firmware's vectors."""
+    if None in (profile.ipop, profile.irq_entry, profile.pendsv_resume, profile.idle):
+        return False
+    return (
+        abs(profile.ipop - LIVE_EXIT_PC) < 0xF0000
+        and abs(profile.irq_entry - LIVE_ENTER_PC) < 0xF0000
+        and abs(profile.pendsv_resume - LIVE_EXIT_PC) < 0xF0000
+    )
+
+
+def build_stub_bytes(profile, *, live: bool = False) -> bytes:
     """Assemble the native RV32I acceleration stubs for the resolved FirmwareProfile."""
     a = _MiniRV32(STUB_BASE)
 
@@ -417,10 +465,103 @@ def build_stub_bytes(profile) -> bytes:
     a.addi(A0, SP, 12)  # original VE_JPEG_START insn (`c.addi4spn a0, 12`)
     a.jump_abs((profile.ve_jpeg_start or profile.base) + 2, T0)
 
+    if live and can_use_native_irq(profile):
+        # 0x400: live_enter — native CLIC IRQ register save & vector jump (zero GDB round-trips)
+        a.org(0x400)
+        a.label("live_enter")
+        a.csrrw(SP, 0x340, SP)  # mscratch
+        a.sw(T0, -4, SP)
+        a.lui(T0, LIVE_IRQ_STATE >> 12)
+        for n in (1, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31):
+            a.sw(n, 16 + 4 * n, T0)
+        a.lw(T1, -4, SP)
+        a.sw(T1, 36, T0)
+        a.lw(T1, 0, T0)
+        a.csrrw(T1, 0x342, T1)  # mcause
+        a.sw(T1, 8, T0)
+        a.csrr(T1, 0x300)       # mstatus
+        a.sw(T1, 12, T0)
+        a.andi(T1, T1, -9)
+        a.li32(T2, 0x1880)
+        a.or_(T1, T1, T2)
+        a.csrw(0x300, T1)
+        a.lw(T2, 44, T0)
+        a.lw(T1, 40, T0)
+        a.lw(T0, 36, T0)
+        a.jal_abs(profile.irq_entry)
+
+        # 0x500: live_exit — native CLIC IRQ restore & PendSV fast switch
+        a.org(0x500)
+        a.label("live_exit")
+        a.csrrw(SP, 0x340, SP)  # mscratch
+        a.lui(T0, LIVE_IRQ_STATE >> 12)
+        a.lw(T1, 8, T0)
+        a.csrw(0x342, T1)       # mcause
+        a.lw(T1, 12, T0)
+        a.csrw(0x300, T1)       # mstatus
+        for n in (1, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31):
+            a.lw(n, 16 + 4 * n, T0)
+        a.lw(A5, 4, T0)
+        a.li32(T1, profile.idle + 2)
+        a.bne(A5, T1, "console_resume")
+        a.li(S0, 0)
+        a.j("check_switch")
+        a.label("console_resume")
+        a.mv(A1, A0)
+        a.label("check_switch")
+        a.lui(T1, 0x20801)
+        a.lbu(T1, 12, T1)
+        a.bnez(T1, "live_switch")
+        a.lw(T1, 40, T0)
+        a.lw(T0, 36, T0)
+        a.jr(A5)
+        a.label("live_switch")
+        a.lui(T1, 0x20801)
+        a.sb(ZERO, 12, T1)
+        a.csrw(0x341, A5)       # mepc
+        a.lw(A5, 144, T0)       # switch counter @ LIVE_IRQ_STATE + 0x90
+        a.addi(A5, A5, 1)
+        a.sw(A5, 144, T0)
+        a.lw(T1, 12, T0)
+        a.andi(T1, T1, -9)
+        a.li32(A5, 0x1880)
+        a.or_(T1, T1, A5)
+        a.csrw(0x300, T1)
+        a.lw(A5, 76, T0)
+        a.lw(T1, 40, T0)
+        a.lw(T0, 36, T0)
+        a.jal_abs(profile.pendsv_resume)
+
+    if live and profile.ve_png_start is not None:
+        # 0x600: live_png — contiguous BGRA copy for pre-decoded PNGs (16-byte aligned pitch)
+        a.org(0x600)
+        a.label("live_png")
+        a.sw(T0, -4, SP)
+        a.sw(T1, -8, SP)
+        a.sw(T2, -12, SP)
+        a.sw(T3, -16, SP)
+        a.lui(T0, BLIT_ARGS >> 12)
+        a.lw(T1, 0x100, T0)     # src
+        a.lw(T2, 0x104, T0)     # dst
+        a.lw(T3, 0x108, T0)     # byte_len (multiple of 4)
+        a.add(T3, T3, T1)
+        a.label("copy_png")
+        a.lw(A0, 0, T1)
+        a.sw(A0, 0, T2)
+        a.addi(T1, T1, 4)
+        a.addi(T2, T2, 4)
+        a.bltu(T1, T3, "copy_png")
+        a.lw(T3, -16, SP)
+        a.lw(T2, -12, SP)
+        a.lw(T1, -8, SP)
+        a.lw(T0, -4, SP)
+        a.addi(A0, SP, 12)      # original VE_PNG_START insn (`c.addi4spn a0, 12`)
+        a.jump_abs(profile.ve_png_start + 2, RA)
+
     return a.assemble()
 
 
-def prepare_preload(temp_dir, code: bytes, guest_assets, profile):
+def prepare_preload(temp_dir, code: bytes, guest_assets, profile, *, live: bool = False):
     """Write patched firmware, pure-Python stubs, OTA assets, and pre-decoded RGB565 boot frames."""
     import numpy as np
     from PIL import Image
@@ -458,7 +599,7 @@ def prepare_preload(temp_dir, code: bytes, guest_assets, profile):
     preload.append(("fw.bin", base))
 
     # 2. Pure-Python assembled RV32I stub block (zero GCC dependency)
-    (temp_dir / "stubs.bin").write_bytes(build_stub_bytes(profile))
+    (temp_dir / "stubs.bin").write_bytes(build_stub_bytes(profile, live=live))
     preload.append(("stubs.bin", STUB_BASE))
 
     # 3. Concatenate read-only OTA assets at ASSET_RAM_BASE
@@ -498,6 +639,20 @@ def prepare_preload(temp_dir, code: bytes, guest_assets, profile):
                 rom_files = read_rom(rfs_bytes[rom_off:])
             except ValueError:
                 continue
+            if live and not is_default:
+                for rel, packet in rom_files.items():
+                    if not rel.endswith(".png") or not packet.startswith(b"\x89PNG"):
+                        continue
+                    try:
+                        with Image.open(io.BytesIO(packet)) as im:
+                            w, h = im.size
+                            pitch = (w * 4 + 15) & ~15
+                            if w > 480 or h > 272 or len(boot_blob) + pitch * h > max_cache_bytes:
+                                continue
+                            boot_cache[packet] = (BOOT_CACHE_BASE + len(boot_blob), w, h)
+                            boot_blob.extend(im.convert("RGBA").tobytes("raw", "BGRA", pitch))
+                    except Exception:
+                        continue
             jpg_items = []
             for rel, jbytes in sorted(rom_files.items()):
                 if not rel.endswith(".jpg") or jbytes[:2] != b"\xff\xd8":

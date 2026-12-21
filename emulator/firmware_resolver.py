@@ -356,10 +356,12 @@ def resolve_firmware(code: bytes, base: int = 0x40000000) -> FirmwareProfile:
             p.view_switch_lui_val = w & 0xFFFFF000
 
     # 9. Optional RT-Thread tickless idle symbols
-    # rt_tick_get(): `lui a5, hi; lw a0, lo(a5); ret` (82 80) right near IDLE
+    # rt_tick_get() & rt_tick_get_millisecond(): `lui a5, hi; lw a0, lo(a5); ret` (82 80) near IDLE.
+    # Picking the address referenced >= 2 times uniquely identifies rt_tick (vs single-use getters).
     if p.idle is not None:
-        search_lo = max(0, (p.idle - base) - 0x1000)
-        search_hi = min(text_end, (p.idle - base) + 0x1000)
+        search_lo = max(0, (p.idle - base) - 0x2000)
+        search_hi = min(text_end, (p.idle - base) + 0x2000)
+        getter_counts: Dict[int, int] = {}
         for off in range(search_lo, search_hi - 10, 2):
             w1, w2 = struct.unpack_from("<II", code, off)
             h3, = struct.unpack_from("<H", code, off + 8)
@@ -369,30 +371,34 @@ def resolve_firmware(code: bytes, base: int = 0x40000000) -> FirmwareProfile:
                 lo = _sign_ext(w2 >> 20, 12)
                 addr = (hi + lo) & 0xFFFFFFFF
                 if 0x40300000 <= addr < 0x42000000:
-                    p.rt_tick_addr = addr
-                    break
-        # Locate RT_SOFT_TIMER_LIST via rt_timer_check pattern near rt_tick_get
+                    getter_counts[addr] = getter_counts.get(addr, 0) + 1
+        multi = [addr for addr, cnt in getter_counts.items() if cnt >= 2]
+        if len(multi) == 1:
+            p.rt_tick_addr = multi[0]
+        elif multi:
+            p.rt_tick_addr = multi[0]
+        # Locate RT_SOFT_TIMER_LIST & RT_HARD_TIMER_LIST via (addr, addr + 8) pair in rt_timer_check
         if p.rt_tick_addr is not None:
-            # In RT-Thread, rt_soft_timer_list is referenced right after rt_tick_addr + 0x1000..0x2000
+            pair_hits: List[int] = []
             for off in range(p.idle - base, min(text_end, (p.idle - base) + 0x4000), 2):
                 pair = _decode_lui_addi_pair(code, off)
                 if pair is not None:
                     _, addr = pair
                     if p.rt_tick_addr + 0x1000 <= addr <= p.rt_tick_addr + 0x2000 and (addr & 3) == 0:
-                        # Check if addr + 8 is also referenced nearby (hard timer list)
                         for off2 in range(off + 4, min(text_end, off + 0x80), 2):
                             pair2 = _decode_lui_addi_pair(code, off2)
                             if pair2 is not None and pair2[1] == addr + 8:
-                                p.rt_soft_timer_list = addr
-                                p.rt_hard_timer_list = addr + 8
+                                pair_hits.append(addr)
                                 break
-                        if p.rt_soft_timer_list is not None:
-                            break
+            if pair_hits:
+                p.rt_soft_timer_list = pair_hits[-1]
+                p.rt_hard_timer_list = pair_hits[-1] + 8
 
-    # lv_tick_set_cb(): `lui a5, hi; sw a0, lo(a5); ret` inside LVGL region
+    # lv_tick_set_cb(): `lui a5, hi; sw a0, lo(a5); ret` inside LVGL region (last match is tick cb)
     if p.lvgl_flush is not None:
         lv_lo = max(0, (p.lvgl_flush - base) + 0x10000)
-        lv_hi = min(text_end, (p.lvgl_flush - base) + 0x30000)
+        lv_hi = min(text_end, (p.lvgl_flush - base) + 0x40000)
+        lv_cands: List[int] = []
         for off in range(lv_lo, lv_hi - 10, 2):
             w1, w2 = struct.unpack_from("<II", code, off)
             h3, = struct.unpack_from("<H", code, off + 8)
@@ -402,7 +408,8 @@ def resolve_firmware(code: bytes, base: int = 0x40000000) -> FirmwareProfile:
                 lo = _sign_ext((((w2 >> 25) & 0x7F) << 5) | ((w2 >> 7) & 0x1F), 12)
                 cb_addr = (hi + lo) & 0xFFFFFFFF
                 if 0x40400000 <= cb_addr < 0x42000000:
-                    p.lv_tick_sys_time = cb_addr - 8
-                    break
+                    lv_cands.append(cb_addr - 8)
+        if lv_cands:
+            p.lv_tick_sys_time = lv_cands[-1]
 
     return p
