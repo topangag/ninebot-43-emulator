@@ -88,7 +88,19 @@ python -m emulator.cli --ota /path/to/your_43_tft_ota.bin \
 # 内存自定义主题对比（不修改磁盘原固件）
 python -m emulator.cli --ota /path/to/your_43_tft_ota.bin \
   --ticks 2600 --fast-idle --custom-theme demo --frame snapshots/custom_theme.png
+
+# 模拟 App 无线热推送：先以 A 主题开机，第 2400 tick 不重启推送 B 主题
+python -m emulator.cli --ota /path/to/os31_safe_slot.bin --base-ota /path/to/stock_full_ota.bin \
+  --nbtheme A.nbtheme --hot-theme 2400:B.nbtheme \
+  --ticks 3600 --fast-idle --speed 0 --frame snapshots/hot_push.png
 ```
+
+> **为什么需要热推送**：`--nbtheme` 只模拟「主题已在开机时挂载」的冷启动。车机上用 App 推送主题时，
+> 固件（OS3.1 自定义模块的 `theme_load_path` → `theme_prepare_layout`）会**复用上一个主题已创建的 LVGL 对象**，
+> 只在槽位类型（图片 / box·bar / 数字池）变化时新建对象，而 LVGL 的绘制层级取决于对象创建顺序。
+> 因此同一个主题，冷启动显示正常，热推送到另一个主题之上时，后层元素可能盖住数字。`--hot-theme`
+> 把新的 `active.rfs` 写入客户机内存，并直接调用固件自己的 `theme_load_path("/data/themes/active.rfs")`
+> （与车机 COMMIT 相同的代码路径，地址自动扫描解析）；GUI 中对应「热推送…」按钮。
 ### 4.对于获取固件
 本仓库不提供任何固件，固件获取请从正规渠道获取。
 

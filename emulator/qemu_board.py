@@ -20,13 +20,14 @@ import time
 import zlib
 
 from .container_reader import load_firmware_container
-from .custom_theme import build_demo_custom_theme
+from .custom_theme import NBTHEME_GUEST_PATH, build_demo_custom_theme, load_nbtheme
 from .fast_accel import (
     BLIT_ARGS,
     LIVE_ENTER_PC,
     LIVE_EXIT_PC,
     LIVE_IRQ_STATE,
     LIVE_PNG_PC,
+    SLOT_TABLE,
     _jal,
     can_use_native_irq,
     clear_fast_slot,
@@ -403,6 +404,122 @@ def board(qemu_exe: Path, preload_files=None, cwd=None):
                 process.kill()
 
 
+CUSTOM_RAM_START = 0x40660000
+CUSTOM_RAM_END = 0x40680000
+THEME_BIN_BYTES = 4096
+
+
+def _find_theme_store(gdb, header: bytes):
+    """Locate the custom module's in-RAM ThemeStore.raw[] copy of the active theme.bin."""
+    ram = gdb.read_memory(CUSTOM_RAM_START, CUSTOM_RAM_END - CUSTOM_RAM_START)
+    off = ram.find(header)
+    while off >= 0 and off % 4:
+        off = ram.find(header, off + 1)
+    if off < 0:
+        return None, None
+    # ThemeStore = raw[4096] + status bytes + uint32 generation. V38 puts generation at
+    # +0x1004, OS3.1 at +0x1008. Pick the first small non-zero counter after the flags.
+    tail = ram[off + THEME_BIN_BYTES : off + THEME_BIN_BYTES + 16]
+    for gen_off in (8, 4, 12):
+        gen, = struct.unpack_from("<I", tail, gen_off)
+        if 0 < gen < 0x10000:
+            return CUSTOM_RAM_START + off, CUSTOM_RAM_START + off + THEME_BIN_BYTES + gen_off
+    return CUSTOM_RAM_START + off, None
+
+
+HOT_RFS_SLOTS = (0x3E000000, 0x3E200000)  # 2 x 2 MiB free guest RAM (below stubs, above boot cache)
+THEME_ACTIVE_PATH = b"/data/themes/active.rfs"
+THEME_BACKUP_PATH = b"/data/themes/previous.rfs"
+
+
+def _rv32_calls_with_a0_const(code: bytes, base: int):
+    """Linear-sweep RV32IMC: yield (a0_const, call_target) for `lui rX; addi a0, rX, lo; jal/c.jal`."""
+    lui = {}
+    prev_a0 = None
+    i = 0
+    n = len(code)
+    while i + 2 <= n:
+        h = code[i] | (code[i + 1] << 8)
+        if h & 3 != 3:  # 16-bit compressed
+            if (h & 0xE003) == 0x2001:  # c.jal (RV32 only)
+                imm = (((h >> 12) & 1) << 11) | (((h >> 11) & 1) << 4) | (((h >> 9) & 3) << 8) | \
+                      (((h >> 8) & 1) << 10) | (((h >> 7) & 1) << 6) | (((h >> 6) & 1) << 7) | \
+                      (((h >> 3) & 7) << 1) | (((h >> 2) & 1) << 5)
+                if imm & 0x800:
+                    imm -= 0x1000
+                if prev_a0 is not None:
+                    yield prev_a0, (base + i + imm) & 0xFFFFFFFF
+            prev_a0 = None
+            i += 2
+            continue
+        if i + 4 > n:
+            break
+        w = struct.unpack_from("<I", code, i)[0]
+        op, rd, rs1 = w & 0x7F, (w >> 7) & 0x1F, (w >> 15) & 0x1F
+        if op == 0x37:
+            lui[rd] = w & 0xFFFFF000
+            prev_a0 = None
+        elif op == 0x13 and (w >> 12) & 7 == 0 and rd == 10 and rs1 in lui:
+            prev_a0 = (lui[rs1] + ((w >> 20) - (0x1000 if w & 0x80000000 else 0))) & 0xFFFFFFFF
+        elif op == 0x6F and rd == 1:
+            imm = (((w >> 31) & 1) << 20) | (((w >> 12) & 0xFF) << 12) | (((w >> 20) & 1) << 11) | \
+                  (((w >> 21) & 0x3FF) << 1)
+            if imm & 0x100000:
+                imm -= 0x200000
+            if prev_a0 is not None:
+                yield prev_a0, (base + i + imm) & 0xFFFFFFFF
+            prev_a0 = None
+        else:
+            prev_a0 = None
+        i += 4
+
+
+def resolve_theme_loader(gdb):
+    """Find the custom module's theme_load_path(const char *path) and the active.rfs string.
+
+    Boot code calls it with "/data/themes/active.rfs" and, on failure, "/data/themes/previous.rfs";
+    the function called with both strings is the loader. Returns (fn_addr, active_str_addr) or (None, None).
+    """
+    ram = gdb.read_memory(CUSTOM_RAM_START, CUSTOM_RAM_END - CUSTOM_RAM_START)
+    a_off = ram.find(THEME_ACTIVE_PATH + b"\0")
+    b_off = ram.find(THEME_BACKUP_PATH + b"\0")
+    if a_off < 0 or b_off < 0:
+        return None, None
+    a_addr, b_addr = CUSTOM_RAM_START + a_off, CUSTOM_RAM_START + b_off
+    with_active, with_backup = {}, set()
+    for const, target in _rv32_calls_with_a0_const(ram, CUSTOM_RAM_START):
+        if not CUSTOM_RAM_START <= target < CUSTOM_RAM_END:
+            continue
+        if const == a_addr:
+            with_active[target] = with_active.get(target, 0) + 1
+        elif const == b_addr:
+            with_backup.add(target)
+    both = [t for t in with_active if t in with_backup]
+    if not both:
+        return None, a_addr
+    return max(both, key=lambda t: with_active[t]), a_addr
+
+
+def _hot_swap_theme_bin(gdb, new_bin: bytes, tick: int, header: bytes) -> dict:
+    """Layout-only hot reload (N3TP LIVE_LAYOUT semantics): replace theme.bin in RAM, bump generation.
+
+    The firmware keeps its LVGL widget objects across reloads and only rebuilds the
+    layout when ThemeStore.generation changes, so this reproduces the vehicle's
+    object-reuse path that a clean boot never exercises.
+    """
+    raw_addr, gen_addr = _find_theme_store(gdb, header)
+    info = {"tick": tick, "raw": hex(raw_addr) if raw_addr else None,
+            "generation_addr": hex(gen_addr) if gen_addr else None}
+    if raw_addr is None or gen_addr is None:
+        info["error"] = "ThemeStore not found in custom RAM"
+        return info
+    gen, = struct.unpack("<I", gdb.read_memory(gen_addr, 4))
+    gdb.memory(raw_addr, bytes(new_bin[:THEME_BIN_BYTES]).ljust(THEME_BIN_BYTES, b"\0"))
+    gdb.memory(gen_addr, struct.pack("<I", gen + 1))
+    info["generation"] = [gen, gen + 1]
+    return info
+
+
 def _pack_ve_pixels(img_rgba, fmt_code: int, alpha_override=None):
     import numpy as np
 
@@ -632,6 +749,7 @@ def run(
     telemetry=None,
     keys=None,
     custom_theme=None,
+    nbtheme=None,
     fast_idle: bool = False,
     realtime: bool = False,
     live_preview: bool = False,
@@ -641,6 +759,7 @@ def run(
     command_queue=None,
     stop_event=None,
     scenario=None,
+    hot_themes=None,
 ):
     """Boot and emulate any compatible Ninebot 4.3-inch TFT firmware on QEMU RV32."""
     qemu_exe = find_qemu_executable(qemu_path)
@@ -664,6 +783,12 @@ def run(
         overlay_dir = None if custom_theme == "demo" else Path(custom_theme)
         rfs_bytes, theme_meta = build_demo_custom_theme(default_rfs, overlay_dir=overlay_dir)
         overrides = {b"/data/romfs/default.rfs": rfs_bytes}
+    wallpaper_meta = None
+    active_theme_header = [None]
+    if assets and nbtheme:
+        rfs_bytes, wallpaper_meta = load_nbtheme(nbtheme)
+        asset_map[NBTHEME_GUEST_PATH] = rfs_bytes
+        active_theme_header[0] = bytes(rfs_bytes[:64])
 
     guest_assets = None
     if assets and asset_map and profile.asset_open and profile.asset_close and profile.asset_read and profile.asset_seek:
@@ -689,6 +814,8 @@ def run(
     }
     if theme_meta:
         report["custom_theme"] = theme_meta
+    if wallpaper_meta:
+        report["nbtheme"] = wallpaper_meta
 
     set_exch = profile.set_exchanged_data
     pending_cmds = []
@@ -707,6 +834,13 @@ def run(
             kcode, kstat, klabel = parse_key_spec(spec)
             scheduled_cmds.append((key_tick, ("key", kcode, kstat, klabel)))
             key_tick += 220
+    for when, theme_path in hot_themes or ():
+        if active_theme_header[0] is None:
+            raise ValueError("--hot-theme requires --nbtheme (a theme must already be active)")
+        hot_rfs, _ = load_nbtheme(theme_path)
+        scheduled_cmds.append((int(when), ("theme_rfs", bytes(hot_rfs))))
+    theme_loader = [None]
+    hot_slot = [0]
 
     timed_inputs = []
     for when, payload in scenario or ():
@@ -883,7 +1017,46 @@ def run(
         def _valid_code_ptr(addr: int) -> bool:
             return base <= addr < base + len(code)
 
+        def _hot_push_rfs(new_rfs: bytes) -> dict:
+            """Emulate the vehicle's wireless COMMIT: replace /data/themes/active.rfs, then run the
+            firmware's own theme_load_path() on it while the previous theme's LVGL objects are live."""
+            info = {"tick": count, "rfs_bytes": len(new_rfs), "mode": "commit"}
+            fn, path_addr = theme_loader[0] if theme_loader[0] else resolve_theme_loader(gdb)
+            theme_loader[0] = (fn, path_addr)
+            if fn is None or guest_assets is None or THEME_ACTIVE_PATH not in guest_assets.assets:
+                # Fall back to a LIVE_LAYOUT-style swap (layout only; assets stay as booted).
+                info.update(_hot_swap_theme_bin(gdb, new_rfs, count, active_theme_header[0]))
+                info["mode"] = "layout_only"
+                return info
+            old = guest_assets.assets[THEME_ACTIVE_PATH]
+            guest_assets.assets[THEME_ACTIVE_PATH] = new_rfs
+            if fast_asset_addrs is not None:
+                addr = HOT_RFS_SLOTS[hot_slot[0] % len(HOT_RFS_SLOTS)]
+                hot_slot[0] += 1
+                gdb.memory(addr, new_rfs)
+                fast_asset_addrs[THEME_ACTIVE_PATH] = (addr, len(new_rfs))
+            for slot, (data, pos) in list(guest_assets.handles.items()):
+                if data is old:  # the firmware's U: driver keeps active.rfs open
+                    guest_assets.handles[slot] = (new_rfs, pos)
+                    if fast_asset_addrs is not None and 0x6000 <= slot < 0x6008:
+                        gdb.memory(SLOT_TABLE + (slot - 0x6000) * 16,
+                                   struct.pack("<2I", *fast_asset_addrs[THEME_ACTIVE_PATH]))
+            pending_cmds.insert(0, ("call", fn, path_addr, 0))
+            info.update(theme_load_path=hex(fn), path=hex(path_addr))
+            return info
+
         def _consume_special_cmds():
+            while pending_cmds and pending_cmds[0][0] in ("theme_bin", "theme_rfs"):
+                kind, payload = pending_cmds.pop(0)
+                if kind == "theme_rfs":
+                    entry = _hot_push_rfs(payload)
+                else:
+                    entry = _hot_swap_theme_bin(gdb, payload, count, active_theme_header[0])
+                    entry["mode"] = "layout_only"
+                report.setdefault("theme_hot_swaps", []).append(entry)
+                active_theme_header[0] = bytes(payload[:64])
+                if on_event:
+                    on_event("theme_hot_swap", entry)
             while pending_cmds and pending_cmds[0][0] == "carwithin_frame":
                 _, val = pending_cmds.pop(0)
                 if isinstance(val, (bytes, bytearray)) and len(val) == 480 * 272 * 2:
@@ -946,6 +1119,12 @@ def run(
                             pending_cmds.append(("key", kcode, kstat, klabel))
                         elif item[0] == "prop":
                             pending_cmds.append(("call", set_exch, int(item[1]), int(item[2])))
+                        elif item[0] == "hot_theme" and active_theme_header[0] is not None:
+                            try:
+                                pending_cmds.append(("theme_rfs", bytes(load_nbtheme(item[1])[0])))
+                            except (OSError, ValueError) as exc:
+                                if on_event:
+                                    on_event("theme_hot_swap", {"error": str(exc)})
                 if scheduled_cmds:
                     ready = [c for t, c in scheduled_cmds if count >= t]
                     if ready:
