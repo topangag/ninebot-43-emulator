@@ -18,6 +18,7 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 from . import qemu_board as qb
+from .custom_theme import load_nbtheme
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SNAP_DIR = REPO_ROOT / "snapshots"
@@ -58,10 +59,12 @@ GEARS = [
 ]
 
 LAMPS = [
-    ("tl", "左转", 0x01702E01, AMBER, AMBER_BG),
-    ("tr", "右转", 0x01B03601, AMBER, AMBER_BG),
-    ("pos", "示宽", 0x01D03A01, ACCENT, ACCENT_BG),
+    ("tl", "左转", 0x02704E01, AMBER, AMBER_BG),   # N3_PROP_TURN_LEFT
+    ("tr", "右转", 0x02784F01, AMBER, AMBER_BG),   # N3_PROP_TURN_RIGHT
+    ("pos", "示宽", 0x01B03601, ACCENT, ACCENT_BG),  # lamp_pos
+    ("low", "近光", 0x01702E01, ACCENT, ACCENT_BG),  # lamp_low
     ("hb", "远光", 0x01382701, CYAN, CYAN_BG),
+    ("fog", "雾灯", 0x01D03A01, ACCENT, ACCENT_BG),  # lamp_fog
     ("pk", "驻车 P", 0x01A83501, AMBER, AMBER_BG),
     ("hot", "高温", 0x01402801, RED, RED_BG),
     ("flt", "故障灯", 0x00100201, RED, RED_BG),
@@ -196,7 +199,7 @@ class HandlebarController:
 
 
 class CockpitApp:
-    def __init__(self, root, initial_bin=None, base_ota=None, qemu_path=None):
+    def __init__(self, root, initial_bin=None, base_ota=None, qemu_path=None, nbtheme=None):
         self.root = root
         self.root.title("Ninebot 4.3\" TFT 通用模拟器  ·  QEMU RV32")
         self.root.configure(bg=BG)
@@ -209,6 +212,7 @@ class CockpitApp:
         self.active_title = ""
         self.active_sha8 = ""
         self.custom_theme = None
+        self.nbtheme_path = Path(nbtheme).resolve() if nbtheme else None
 
         self.cmd_q = queue.Queue()
         self.stop_evt = threading.Event()
@@ -323,6 +327,22 @@ class CockpitApp:
             bg=SURFACE_ALT, fg=FG_DIM, font_size=8, padx=8, pady=4,
         )
         self.btn_theme.pack(side="left", padx=2)
+
+        self.btn_wallpaper = self._pill_btn(
+            fw_bar, "壁纸 .nbtheme…", self.import_nbtheme,
+            bg=SURFACE_ALT, fg=FG_DIM, font_size=8, padx=8, pady=4,
+        )
+        self.btn_wallpaper.pack(side="left", padx=2)
+        self.btn_wallpaper_clear = self._pill_btn(
+            fw_bar, "✕", self.clear_nbtheme,
+            bg=SURFACE_ALT, fg=FG_DIM, font_size=8, padx=5, pady=4,
+        )
+        self.btn_hot_push = self._pill_btn(
+            fw_bar, "热推送…", self.hot_push_nbtheme,
+            bg=SURFACE_ALT, fg=FG_DIM, font_size=8, padx=8, pady=4,
+        )
+        self.btn_hot_push.pack(side="left", padx=2)
+        self._update_wallpaper_btn()
 
         tk.Frame(fw_bar, bg=BORDER, width=1, height=22).pack(side="left", padx=6)
 
@@ -480,7 +500,7 @@ class CockpitApp:
         r2 = tk.Frame(lamp_in, bg=SURFACE)
         r2.pack(fill="x", pady=2)
         for idx, (key, title, prop_id, on_fg, on_bg) in enumerate(LAMPS):
-            parent = r1 if idx < 4 else r2
+            parent = r1 if idx < 5 else r2
             b = self._pill_btn(
                 parent, title,
                 lambda k=key, p=prop_id, fg=on_fg, bg=on_bg: self.toggle_lamp(k, p, fg, bg),
@@ -666,6 +686,58 @@ class CockpitApp:
             if self.active_bin_path and self.active_bin_path.is_file():
                 self.restart()
 
+    def import_nbtheme(self):
+        chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="选择壁纸 / 主题包（.nbtheme 或 active.rfs，挂载到 /data/themes/active.rfs）",
+            filetypes=[("Ninebot 主题包", "*.nbtheme *.rfs"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            load_nbtheme(chosen)
+        except Exception as exc:
+            messagebox.showerror("壁纸无效", str(exc), parent=self.root)
+            return
+        self.nbtheme_path = Path(chosen).resolve()
+        self._update_wallpaper_btn()
+        self.restart()
+
+    def hot_push_nbtheme(self):
+        """Push another theme over the live one without rebooting (like the phone app's Wi-Fi push)."""
+        if self.nbtheme_path is None:
+            messagebox.showinfo("热推送", "请先用「壁纸 .nbtheme…」加载一个开机主题，再热推送另一个主题。", parent=self.root)
+            return
+        chosen = filedialog.askopenfilename(
+            parent=self.root,
+            title="热推送主题（模拟 App 无线推送：不重启，复用当前主题的 LVGL 对象）",
+            filetypes=[("Ninebot 主题包", "*.nbtheme *.rfs"), ("所有文件", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            load_nbtheme(chosen)
+        except Exception as exc:
+            messagebox.showerror("主题无效", str(exc), parent=self.root)
+            return
+        self.cmd_q.put(("hot_theme", str(Path(chosen).resolve())))
+        self.note_lbl.config(text=f"已热推送 {Path(chosen).name}（未重启）")
+
+    def clear_nbtheme(self):
+        if self.nbtheme_path is None:
+            return
+        self.nbtheme_path = None
+        self._update_wallpaper_btn()
+        self.restart()
+
+    def _update_wallpaper_btn(self):
+        if self.nbtheme_path:
+            self.btn_wallpaper.config(text=f"壁纸: {self.nbtheme_path.stem[:14]}", bg=CYAN_BG, fg=CYAN)
+            self.btn_wallpaper_clear.pack(side="left", after=self.btn_wallpaper, padx=(0, 2))
+        else:
+            self.btn_wallpaper.config(text="壁纸 .nbtheme…", bg=SURFACE_ALT, fg=FG_DIM)
+            self.btn_wallpaper_clear.pack_forget()
+
     def start_bin(self, ota_path: Path):
         ota_path = Path(ota_path).resolve()
         if not ota_path.is_file():
@@ -730,6 +802,7 @@ class CockpitApp:
                     tick_limit=0,
                     power_on=True,
                     custom_theme=self.custom_theme,
+                    nbtheme=self.nbtheme_path,
                     fast_idle=True,
                     realtime=True,
                     live_preview=True,
@@ -814,7 +887,7 @@ class CockpitApp:
         self.root.destroy()
 
 
-def launch_gui(initial_bin=None, base_ota=None, qemu_path=None):
+def launch_gui(initial_bin=None, base_ota=None, qemu_path=None, nbtheme=None):
     root = tk.Tk()
-    CockpitApp(root, initial_bin=initial_bin, base_ota=base_ota, qemu_path=qemu_path)
+    CockpitApp(root, initial_bin=initial_bin, base_ota=base_ota, qemu_path=qemu_path, nbtheme=nbtheme)
     root.mainloop()

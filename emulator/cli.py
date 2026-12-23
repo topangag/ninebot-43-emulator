@@ -7,6 +7,13 @@ import sys
 from . import qemu_board as qb
 
 
+def _parse_hot_theme(spec, parser):
+    tick, sep, path = spec.partition(":")
+    if not sep or not tick.isdigit() or not path:
+        parser.error(f"--hot-theme expects TICK:PATH, got {spec!r}")
+    return int(tick), Path(path)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Universal Ninebot 4.3-inch TFT (ArtInChip D13x RV32) QEMU Emulator"
@@ -28,6 +35,10 @@ def main(argv=None):
     parser.add_argument("--gear", type=int, help="Synthetic gear state (0/3/4/5/7/8)")
     parser.add_argument("--key", action="append", help="Inject handlebar key (<up|down|middle|right_rear>:<click|double|long>)")
     parser.add_argument("--custom-theme", help='Custom theme: "demo" or path to overlay directory')
+    parser.add_argument("--nbtheme", type=Path, help="Wallpaper/theme .nbtheme (or active.rfs) mounted at /data/themes/active.rfs")
+    parser.add_argument("--hot-theme", action="append", metavar="TICK:PATH",
+                        help="Hot-reload another .nbtheme's theme.bin at guest tick TICK (emulates a phone-app push "
+                             "over a theme that is already live; requires --nbtheme). Repeatable.")
     parser.add_argument("--fast-idle", action="store_true", help="Enable pure-Python RV32I stub + tickless idle acceleration")
     parser.add_argument("--realtime", action="store_true", help="Pace simulation clock to ~1.0x real time")
     args = parser.parse_args(argv)
@@ -36,7 +47,7 @@ def main(argv=None):
 
     if args.gui or (ota_path is None and not args.inspect):
         from .cockpit_gui import launch_gui
-        launch_gui(initial_bin=ota_path, base_ota=args.base_ota, qemu_path=args.qemu)
+        launch_gui(initial_bin=ota_path, base_ota=args.base_ota, qemu_path=args.qemu, nbtheme=args.nbtheme)
         return 0
 
     if ota_path is None:
@@ -79,8 +90,10 @@ def main(argv=None):
         telemetry=telemetry or None,
         keys=args.key,
         custom_theme=args.custom_theme,
+        nbtheme=args.nbtheme,
         fast_idle=args.fast_idle,
         realtime=args.realtime,
+        hot_themes=[_parse_hot_theme(spec, parser) for spec in args.hot_theme or ()],
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0

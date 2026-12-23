@@ -146,3 +146,53 @@ def build_demo_custom_theme(default_rfs_bytes: bytes, overlay_dir=None) -> tuple
         "rfs_bytes": len(rfs_bytes),
         "rfs_sha256": hashlib.sha256(rfs_bytes).hexdigest(),
     }
+
+
+NBTHEME_GUEST_PATH = b"/data/themes/active.rfs"
+NBTHEME_MAX_RFS_BYTES = 2 * 1024 * 1024
+
+
+def load_nbtheme(path) -> tuple:
+    """Load a user wallpaper/theme package for /data/themes/active.rfs.
+
+    Accepts a `.nbtheme` ZIP (uses its `compiled/active.rfs` member) or a raw `active.rfs`.
+    Returns (rfs_bytes, meta). The file on disk is only read, never modified.
+    """
+    import json
+    import zipfile
+    import zlib
+
+    path = Path(path)
+    raw = path.read_bytes()
+    manifest = {}
+    if raw.startswith(b"PK"):
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            names = set(zf.namelist())
+            if "compiled/active.rfs" not in names:
+                raise ValueError(f"{path.name}: .nbtheme 缺少 compiled/active.rfs")
+            rfs = zf.read("compiled/active.rfs")
+            if "manifest.json" in names:
+                try:
+                    manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+                except ValueError:
+                    manifest = {}
+        want = manifest.get("rfs_crc32")
+        if want is not None:
+            want = int(want, 16) if isinstance(want, str) else int(want)
+            if want != zlib.crc32(rfs):
+                raise ValueError(f"{path.name}: manifest rfs_crc32 与 active.rfs 不一致")
+    else:
+        rfs = raw
+    if len(rfs) < 4096:
+        raise ValueError(f"{path.name}: active.rfs 只有 {len(rfs)} B，不足 4096 B 头")
+    if len(rfs) > NBTHEME_MAX_RFS_BYTES:
+        raise ValueError(f"{path.name}: active.rfs {len(rfs)} B 超过 2 MiB 车机上限")
+    if rfs.find(b"-rom1fs-", 4096, 4096 + 16) < 0:
+        raise ValueError(f"{path.name}: active.rfs 在 4096 偏移处缺少 -rom1fs- 头")
+    return rfs, {
+        "theme_name": manifest.get("name") or path.stem,
+        "source": str(path),
+        "guest_path": NBTHEME_GUEST_PATH.decode("ascii"),
+        "rfs_bytes": len(rfs),
+        "rfs_sha256": hashlib.sha256(rfs).hexdigest(),
+    }
